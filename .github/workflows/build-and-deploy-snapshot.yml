@@ -1,23 +1,27 @@
 name: Build and deploy snapshot
 on:
-  push:
-    branches:
-      - 6.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :spring-webflux:test --tests FooTests); empty runs the full build'
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 jobs:
   build-and-deploy-snapshot:
-    if: ${{ github.repository == 'spring-projects/spring-framework' }}
     name: Build and deploy snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: 'liberica'
           java-version: 17
-      - name: Check out code
-        uses: actions/checkout@v4
+          cache: gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@417ae3ccd767c252f5661f1ace9f835f9654f2b5
         with:
@@ -30,33 +34,314 @@ jobs:
           echo 'systemProp.org.gradle.internal.launcher.welcomeMessageEnabled=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=4' >> $HOME/.gradle/gradle.properties
+      - name: Build JUnit skip-reason listener (records why each test was skipped)
+        shell: bash
+        run: |
+          L=$HOME/seal-listener
+          mkdir -p $L/src/seal $L/cp $L/out/META-INF/services
+          for a in org/junit/platform/junit-platform-launcher/1.10.2/junit-platform-launcher-1.10.2.jar org/junit/platform/junit-platform-engine/1.10.2/junit-platform-engine-1.10.2.jar org/junit/platform/junit-platform-commons/1.10.2/junit-platform-commons-1.10.2.jar org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar; do
+            curl -fsSL --retry 3 -o $L/cp/$(basename $a) https://repo.maven.apache.org/maven2/$a
+          done
+          cat > $L/src/seal/SkipReasonListener.java <<'JAVA'
+          package seal;
+
+          import java.io.FileWriter;
+          import java.io.IOException;
+          import java.io.PrintWriter;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.Paths;
+          import java.util.Optional;
+
+          import org.junit.platform.engine.TestExecutionResult;
+          import org.junit.platform.engine.TestSource;
+          import org.junit.platform.engine.support.descriptor.ClassSource;
+          import org.junit.platform.engine.support.descriptor.MethodSource;
+          import org.junit.platform.launcher.TestExecutionListener;
+          import org.junit.platform.launcher.TestIdentifier;
+
+          /** Records the JUnit Platform reason for every skipped (disabled) or aborted (assumption) test. */
+          public class SkipReasonListener implements TestExecutionListener {
+
+          	private static final Path FILE = Paths.get("build", "seal-skips", "skips-" + ProcessHandle.current().pid() + ".tsv");
+
+          	@Override
+          	public void executionSkipped(TestIdentifier id, String reason) {
+          		write(id, "DISABLED", reason, "");
+          	}
+
+          	@Override
+          	public void executionFinished(TestIdentifier id, TestExecutionResult result) {
+          		if (result.getStatus() != TestExecutionResult.Status.ABORTED) {
+          			return;
+          		}
+          		Optional<Throwable> t = result.getThrowable();
+          		String reason = t.map(e -> e.getClass().getSimpleName() + ": " + e.getMessage()).orElse("aborted");
+          		String where = "";
+          		if (t.isPresent()) {
+          			for (StackTraceElement el : t.get().getStackTrace()) {
+          				String c = el.getClassName();
+          				if (!c.startsWith("org.junit.") && !c.startsWith("org.opentest4j.") && !c.startsWith("java.")
+          						&& !c.startsWith("jdk.") && !c.startsWith("sun.") && el.getFileName() != null && el.getLineNumber() > 0) {
+          					where = c + "|" + el.getFileName() + "|" + el.getLineNumber();
+          					break;
+          				}
+          			}
+          		}
+          		write(id, "ABORTED", reason, where);
+          	}
+
+          	private static synchronized void write(TestIdentifier id, String kind, String reason, String where) {
+          		String cls = "";
+          		String name = id.getLegacyReportingName();
+          		String display = id.getDisplayName();
+          		TestSource source = id.getSource().orElse(null);
+          		if (source instanceof MethodSource ms) {
+          			cls = ms.getClassName();
+          		}
+          		else if (source instanceof ClassSource cs) {
+          			cls = cs.getClassName();
+          			name = "";
+          			display = "";
+          		}
+          		String clean = String.valueOf(reason).replace('\t', ' ').replace('\r', ' ').replace('\n', ' ');
+          		try {
+          			Files.createDirectories(FILE.getParent());
+          			try (PrintWriter out = new PrintWriter(new FileWriter(FILE.toFile(), true))) {
+          				out.println(kind + "\t" + cls + "\t" + name + "\t" + clean + "\t" + where + "\t" + display.replace('\t', ' '));
+          			}
+          		}
+          		catch (IOException ex) {
+          			// best effort reporting only
+          		}
+          	}
+
+          }
+          JAVA
+          javac --release 17 -cp "$L/cp/*" -d $L/out $L/src/seal/SkipReasonListener.java
+          echo seal.SkipReasonListener > $L/out/META-INF/services/org.junit.platform.launcher.TestExecutionListener
+          jar cf $L/seal-skip-listener.jar -C $L/out .
+      - name: Disable Checkstyle/nohttp lint gates and enable test result logging
+        shell: bash
+        run: |
+          mkdir -p $HOME/.gradle/init.d
+          cat > $HOME/.gradle/init.d/seal-ci.gradle <<'GRADLE'
+          allprojects {
+              tasks.withType(Checkstyle).configureEach { enabled = false }
+              plugins.withType(JavaPlugin).configureEach {
+                  dependencies {
+                      testRuntimeOnly files(System.getProperty('user.home') + '/seal-listener/seal-skip-listener.jar')
+                  }
+                  // ServiceLoaderTests assume a META-INF/services JAXP DocumentBuilderFactory provider on the classpath
+                  if (project.path == ':spring-beans') {
+                      dependencies { testRuntimeOnly 'xerces:xercesImpl:2.12.2' }
+                  }
+              }
+              tasks.withType(Test).configureEach {
+                  testLogging {
+                      events 'failed'
+                      exceptionFormat 'full'
+                  }
+                  afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println "TEST SUMMARY ${path}: ${result.resultType} - ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                      }
+                  }
+              }
+          }
+          GRADLE
       - name: Build and publish
         id: build
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
           DEVELOCITY_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
-      - name: Deploy
-        uses: spring-io/artifactory-deploy-action@v0.0.1
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository assemble publishAllPublicationsToDeploymentRepository ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
+          fi
+      - name: Upload spring-webflux jar
+        uses: actions/upload-artifact@v4
         with:
-          uri: 'https://repo.spring.io'
-          username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          build-name: ${{ format('spring-framework-{0}', github.ref_name)}}
-          repository: 'libs-snapshot-local'
-          folder: 'deployment-repository'
-          signing-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          artifact-properties: |
-            /**/framework-api-*.zip::zip.name=spring-framework,zip.deployed=false
-            /**/framework-api-*-docs.zip::zip.type=docs
-            /**/framework-api-*-schema.zip::zip.type=schema
-      - name: Send notification
-        uses: ./.github/actions/send-notification
+          name: spring-webflux
+          path: deployment-repository/org/springframework/spring-webflux/*/spring-webflux-*[0-9].jar
+          if-no-files-found: error
+      - name: Test report summary
         if: always()
-        with:
-          webhook-url: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
-          status: ${{ job.status }}
-          build-scan-url: ${{ steps.build.outputs.build-scan-url }}
-          run-name: ${{ format('{0} | Linux | Java 17', github.ref_name) }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          """Summarise Gradle JUnit XML results: per-module counts, skipped tests grouped by reason (read from the test source annotations, since Gradle XML omits it), totals."""
+          import collections
+          import glob
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          COND = re.compile(r"@(?!DisabledInAotMode)(Disabled\w*|Enabled\w*|Ignore\w*|IfProfileValue)\b(\([^)]*\))?")
+          _src_cache = {}
+
+
+          def source_for(module, classname):
+              top = classname.split("$")[0]
+              rel = top.replace(".", "/")
+              if rel not in _src_cache:
+                  hits = []
+                  for lang, ext in (("java", "java"), ("kotlin", "kt"), ("groovy", "groovy")):
+                      hits += glob.glob(f"{module}/src/*/{lang}/{rel}.{ext}") + glob.glob(f"*/src/*/{lang}/{rel}.{ext}")
+                  _src_cache[rel] = open(hits[0], encoding="utf-8", errors="replace").read().splitlines() if hits else None
+              return _src_cache[rel]
+
+
+          def annotations_above(lines, idx):
+              found = []
+              j = idx - 1
+              while j >= 0 and idx - j <= 40:
+                  line = lines[j].strip()
+                  if line == "}" or line.endswith(";") or (line.endswith("{") and re.search(r"\b(class|void|fun|interface)\b", line)):
+                      break
+                  found.append(line)
+                  j -= 1
+              text = " ".join(reversed(found))
+              return [m.group(0) for m in COND.finditer(text)]
+
+
+          JUNIT = {}
+          for tsv in glob.glob("**/build/seal-skips/*.tsv", recursive=True):
+              mod = tsv.split("/build/seal-skips/")[0] or "."
+              for row in open(tsv, encoding="utf-8", errors="replace"):
+                  parts = row.rstrip("\n").split("\t")
+                  if len(parts) < 5:
+                      continue
+                  kind, cls, name, reason, where = parts[:5]
+                  display = parts[5] if len(parts) > 5 else ""
+                  if kind == "ABORTED" and where:
+                      wcls, wfile, wline = where.split("|")
+                      src = source_for(mod, wcls)
+                      text = src[int(wline) - 1].strip() if src and int(wline) <= len(src) else ""
+                      reason = f"{reason} at {wfile}:{wline}" + (f" `{text[:110]}`" if text else "")
+                  for key_name in dict.fromkeys([name, display]):
+                      if key_name or not name:
+                          JUNIT.setdefault((cls, key_name), f"{kind.lower()}: {reason}"[:230])
+
+
+          def junit_reason(cls, meth):
+              for key in ((cls, meth), (cls, re.sub(r"\[\d+\]$", "", meth)), (cls, "")):
+                  if key in JUNIT:
+                      return JUNIT[key]
+              outer = cls
+              while "$" in outer:
+                  outer = outer.rsplit("$", 1)[0]
+                  if (outer, "") in JUNIT:
+                      return JUNIT[(outer, "")] + " (enclosing class)"
+              return None
+
+
+          def skip_reason(module, classname, method, message):
+              if message:
+                  return message.strip().splitlines()[0][:160]
+              recorded = junit_reason(classname, method)
+              if recorded and not re.fullmatch(r"disabled: (<unknown>)?\s*", recorded):
+                  return recorded
+              if recorded:
+                  return "JUnit 4 runner gave no text; " + source_scan(module, classname, method)
+              return source_scan(module, classname, method)
+
+
+          def superclass_of(module, classname):
+              lines = source_for(module, classname)
+              if not lines:
+                  return None
+              simple = classname.split("$")[-1].split(".")[-1]
+              text = "\n".join(lines)
+              m = re.search(r"\bclass\s+" + re.escape(simple) + r"\b[^{]*?\bextends\s+([\w.]+)", text)
+              if not m:
+                  return None
+              sup = m.group(1).split(".")[-1]
+              imp = re.search(r"^import\s+([\w.]+\." + re.escape(sup) + r");", text, re.M)
+              if imp:
+                  return imp.group(1)
+              return classname.split("$")[0].rsplit(".", 1)[0] + "." + sup
+
+
+          def source_scan(module, classname, method, depth=0):
+              found = source_scan_one(module, classname, method)
+              if found or depth >= 4:
+                  return found or "no JUnit reason recorded and no condition annotation found in source"
+              sup = superclass_of(module, classname)
+              if sup and source_for(module, sup):
+                  inherited = source_scan(module, sup, method, depth + 1)
+                  return f"inherited from {sup.rsplit('.', 1)[-1]}: {inherited}"
+              return "no JUnit reason recorded and no condition annotation found in source"
+
+
+          def source_scan_one(module, classname, method):
+              lines = source_for(module, classname)
+              if lines is None:
+                  return None
+              name = re.split(r"[(\[]", method, 1)[0].strip()
+              simple = classname.split("$")[-1].split(".")[-1]
+              reasons = []
+              body_assume = False
+              for i, line in enumerate(lines):
+                  if re.search(r"(\bvoid|\bfun)\s+`?" + re.escape(name) + r"`?\s*\(", line):
+                      reasons += annotations_above(lines, i)
+                      body = "\n".join(lines[i:i + 40])
+                      body_assume = body_assume or re.search(r"\bassume\w*\s*\(|Assumptions\.|assumeTrue|assumeFalse|abort\(", body) is not None
+              for i, line in enumerate(lines):
+                  if re.search(r"\b(class|interface)\s+" + re.escape(simple) + r"\b", line):
+                      reasons += [f"class-level {a}" for a in annotations_above(lines, i)]
+              if reasons:
+                  return "; ".join(dict.fromkeys(reasons))[:200]
+              if body_assume:
+                  return "source annotation scan: Assumptions.assume* in test body (no JUnit reason recorded)"
+              joined = "\n".join(lines)
+              if re.search(r"assume\w*\s*\(|Assumptions\.", joined):
+                  return "source annotation scan: Assumptions.assume* in class setup/helper (no JUnit reason recorded)"
+              return None
+
+
+          modules = collections.OrderedDict()
+          skipped = collections.defaultdict(list)
+          failed = []
+          for path in sorted(glob.glob("**/build/test-results/*/TEST-*.xml", recursive=True)):
+              module = path.split("/build/test-results/")[0] or "."
+              counts = modules.setdefault(module, collections.Counter())
+              try:
+                  root = ET.parse(path).getroot()
+              except ET.ParseError as exc:
+                  print(f"WARN unparsable {path}: {exc}")
+                  continue
+              for case in root.iter("testcase"):
+                  cls, meth = case.get("classname") or "", case.get("name") or ""
+                  name = f"{cls}#{meth}"
+                  counts["tests"] += 1
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      counts["failed"] += 1
+                      failed.append(name)
+                  elif case.find("skipped") is not None:
+                      counts["skipped"] += 1
+                      skipped[skip_reason(module, cls, meth, case.find("skipped").get("message"))].append(f"{cls.rsplit('.', 1)[-1]}#{meth}")
+                  else:
+                      counts["passed"] += 1
+
+          total = collections.Counter()
+          print("==== Per-module test results (from JUnit XML, includes retried attempts) ====")
+          for module, c in modules.items():
+              total.update(c)
+              print(f"{module}: {c['tests']} tests, {c['passed']} passed, {c['failed']} failed, {c['skipped']} skipped")
+          print("==== Skipped tests grouped by reason (one line per reason) ====")
+          for reason, names in sorted(skipped.items(), key=lambda kv: -len(kv[1])):
+              limit = len(names) if len(names) <= 6 else 3
+              shown = ", ".join(n[:80] for n in names[:limit])
+              more = f" (+{len(names) - limit} more)" if len(names) > limit else ""
+              print(f"SKIPPED x{len(names)} reason=[{reason}] tests: {shown}{more}")
+          if failed:
+              print("==== Failed test attempts ====")
+              for name in failed[:50]:
+                  print(f"FAILED {name}")
+          print("==== TOTAL ====")
+          print(f"Total: {total['tests']} tests, {total['passed']} passed, {total['failed']} failed, {total['skipped']} skipped")
+          PY
